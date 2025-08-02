@@ -1,0 +1,117 @@
+name: Tailscale with OIDC JWT auth
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-connect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Tailscale repository
+        uses: actions/checkout@v4
+        with:
+          repository: tailscale/tailscale
+          ref: sam/tailscale-up-with-jwt
+          path: tailscale-src
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: tailscale-src/go.sum
+
+      - name: Build Tailscale client and daemon
+        working-directory: tailscale-src
+        run: |
+          echo "Building tailscale client..."
+          ./build_dist.sh tailscale.com/cmd/tailscale
+          echo "Building tailscaled daemon..."
+          ./build_dist.sh tailscale.com/cmd/tailscaled
+
+          # Make binaries accessible
+          sudo cp tailscale /usr/local/bin/
+          sudo cp tailscaled /usr/local/bin/
+
+          echo "Tailscale version:"
+          tailscale version
+
+      - name: Configure GitHub OIDC token
+        id: get-jwt
+        env:
+          AUDIENCE_CLAIM: ${{ secrets.AUDIENCE_CLAIM }}
+        run: |
+          # Request JWT token from GitHub OIDC
+          JWT_TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE_CLAIM" | jq -r '.value')
+
+          if [ "$JWT_TOKEN" = "null" ] || [ -z "$JWT_TOKEN" ]; then
+            echo "Failed to get JWT token"
+            exit 1
+          fi
+
+          # Mask the token in logs for security
+          echo "::add-mask::$JWT_TOKEN"
+          echo "jwt-token=$JWT_TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Start Tailscale daemon
+        run: |
+          echo "Starting tailscaled daemon..."
+          sudo tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock &
+
+          # Wait for daemon to start
+          sleep 5
+
+          # Check if daemon is running
+          if ! pgrep tailscaled > /dev/null; then
+            echo "Failed to start tailscaled daemon"
+            exit 1
+          fi
+
+          echo "Tailscaled daemon started successfully"
+
+      - name: Connect to Tailscale with JWT
+        env:
+          JWT_TOKEN: ${{ steps.get-jwt.outputs.jwt-token }}
+        run: |
+          echo "Connecting to Tailscale using JWT..."
+
+          # Create necessary directories
+          sudo mkdir -p /var/lib/tailscale /var/run/tailscale
+
+          # Connect using JWT as authkey
+          sudo tailscale up --authkey="$JWT_TOKEN&ephemeral=true&preauthorize=true"
+
+          echo "Tailscale connection status:"
+          sudo tailscale status
+
+          echo "Tailscale IP:"
+          sudo tailscale ip
+
+      - name: Test connectivity
+        run: |
+          echo "Testing Tailscale connectivity..."
+
+          # Test basic connectivity
+          if sudo tailscale ping --timeout=10s $(sudo tailscale ip -4); then
+            echo "✅ Self-ping successful"
+          else
+            echo "❌ Self-ping failed"
+          fi
+
+          # Show current status
+          echo "Final Tailscale status:"
+          sudo tailscale status --json
+
+      - name: Cleanup
+        if: always()
+        run: |
+          echo "Cleaning up Tailscale connection..."
+          sudo tailscale logout || true
+          sudo pkill tailscaled || true
